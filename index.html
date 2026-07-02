@@ -1,0 +1,795 @@
+import React, { useState, useEffect, useMemo, useCallback } from "react";
+import {
+  Package, PackagePlus, PackageMinus, History, Truck, CheckSquare,
+  Square, Plus, Trash2, Search, X, ClipboardList, TrendingUp,
+  TrendingDown, Boxes, AlertCircle, Loader2, Pencil,
+} from "lucide-react";
+
+// ---------- Seed data: transcribed from the uploaded order sheet ----------
+const SEED_PRODUCTS = [
+  { code: "80001557", name: "กล่อง 00 (ไม่พิมพ์)", unit: "แพ็ค", subunit: 40, price: 20.8 },
+  { code: "80001043", name: "กล่อง 0", unit: "แพ็ค", subunit: 40, price: 28.2 },
+  { code: "80001051", name: "กล่อง A", unit: "แพ็ค", subunit: 40, price: 40.8 },
+  { code: "80001052", name: "กล่อง B", unit: "แพ็ค", subunit: 40, price: 65.8 },
+  { code: "80001053", name: "กล่อง C", unit: "แพ็ค", subunit: 40, price: 84.8 },
+  { code: "80001054", name: "กล่อง D", unit: "แพ็ค", subunit: 40, price: 122.8 },
+  { code: "80001055", name: "กล่อง E", unit: "แพ็ค", subunit: 40, price: 149.8 },
+  { code: "80001237", name: "กล่อง F-เล็ก (31x36x13)", unit: "แพ็ค", subunit: 20, price: 171.8 },
+  { code: "80001056", name: "กล่อง F-กลาง (30x45x20)", unit: "แพ็ค", subunit: 20, price: 248.0 },
+  { code: "80002109", name: "กล่อง F-ใหญ่ (32x48x30)", unit: "แพ็ค", subunit: 20, price: 291.8 },
+  { code: "80001057", name: "กล่อง G", unit: "แพ็ค", subunit: 20, price: 219.8 },
+  { code: "80001814", name: "กล่อง I/5 (ความหนา 5 ชั้น)", unit: "แพ็ค", subunit: 20, price: 919.8 },
+];
+
+const THB = (n) =>
+  (Number(n) || 0).toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+const todayStr = () => new Date().toISOString().slice(0, 10);
+const fmtDateTH = (iso) => {
+  try {
+    return new Date(iso + "T00:00:00").toLocaleDateString("th-TH", {
+      day: "numeric", month: "short", year: "2-digit",
+    });
+  } catch {
+    return iso;
+  }
+};
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+// ---------- Storage helpers (personal, per-user) ----------
+async function loadJSON(key, fallback) {
+  try {
+    const res = await window.storage.get(key, false);
+    if (!res || res.value == null) return fallback;
+    return JSON.parse(res.value);
+  } catch {
+    return fallback;
+  }
+}
+async function saveJSON(key, value) {
+  try {
+    await window.storage.set(key, JSON.stringify(value), false);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export default function StockApp() {
+  const [ready, setReady] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [products, setProducts] = useState(SEED_PRODUCTS);
+  const [txns, setTxns] = useState([]); // {id,type:'in'|'out',code,qty,unitPrice,amount,date,note,loaded,checked}
+  const [tab, setTab] = useState("dashboard"); // dashboard | in | out | history | products
+  const [toast, setToast] = useState(null);
+
+  // ---- initial load ----
+  useEffect(() => {
+    (async () => {
+      const [p, t] = await Promise.all([
+        loadJSON("stockapp:products", null),
+        loadJSON("stockapp:transactions", null),
+      ]);
+      if (p && Array.isArray(p) && p.length) setProducts(p);
+      else await saveJSON("stockapp:products", SEED_PRODUCTS);
+      if (t && Array.isArray(t)) setTxns(t);
+      setReady(true);
+    })();
+  }, []);
+
+  const persist = useCallback(async (nextProducts, nextTxns) => {
+    setSaving(true);
+    await Promise.all([
+      nextProducts ? saveJSON("stockapp:products", nextProducts) : Promise.resolve(),
+      nextTxns ? saveJSON("stockapp:transactions", nextTxns) : Promise.resolve(),
+    ]);
+    setSaving(false);
+  }, []);
+
+  const showToast = (msg, kind = "ok") => {
+    setToast({ msg, kind, id: uid() });
+    setTimeout(() => setToast((cur) => (cur && cur.msg === msg ? null : cur)), 2600);
+  };
+
+  // ---- derived: stock balance per product ----
+  const balances = useMemo(() => {
+    const map = {};
+    products.forEach((p) => (map[p.code] = { qty: 0, inQty: 0, outQty: 0 }));
+    txns.forEach((t) => {
+      if (!map[t.code]) map[t.code] = { qty: 0, inQty: 0, outQty: 0 };
+      if (t.type === "in") {
+        map[t.code].qty += t.qty;
+        map[t.code].inQty += t.qty;
+      } else {
+        map[t.code].qty -= t.qty;
+        map[t.code].outQty += t.qty;
+      }
+    });
+    return map;
+  }, [products, txns]);
+
+  const totals = useMemo(() => {
+    let stockValue = 0, revenue = 0, lowStock = 0, totalUnits = 0;
+    products.forEach((p) => {
+      const bal = balances[p.code]?.qty || 0;
+      stockValue += bal * p.price;
+      totalUnits += bal;
+      if (bal <= 2) lowStock += 1;
+    });
+    txns.forEach((t) => {
+      if (t.type === "out") revenue += t.amount;
+    });
+    return { stockValue, revenue, lowStock, totalUnits };
+  }, [products, balances, txns]);
+
+  const addTxn = async (txn) => {
+    const next = [{ ...txn, id: uid() }, ...txns];
+    setTxns(next);
+    await persist(null, next);
+  };
+
+  const deleteTxn = async (id) => {
+    const next = txns.filter((t) => t.id !== id);
+    setTxns(next);
+    await persist(null, next);
+  };
+
+  const addProduct = async (prod) => {
+    const next = [...products, prod];
+    setProducts(next);
+    await persist(next, null);
+  };
+
+  const deleteProduct = async (code) => {
+    const next = products.filter((p) => p.code !== code);
+    setProducts(next);
+    await persist(next, null);
+  };
+
+  if (!ready) {
+    return (
+      <div style={{ ...S.page, display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <div style={{ textAlign: "center", color: S.colors.ink }}>
+          <Loader2 className="spin" size={32} style={{ animation: "spin 1s linear infinite" }} />
+          <div style={{ marginTop: 12, fontFamily: S.font.body }}>กำลังโหลดข้อมูล…</div>
+        </div>
+        <style>{`@keyframes spin{to{transform:rotate(360deg)}}`}</style>
+      </div>
+    );
+  }
+
+  return (
+    <div style={S.page}>
+      <GlobalStyle />
+      <Header saving={saving} />
+      <NavTabs tab={tab} setTab={setTab} lowStock={totals.lowStock} />
+
+      <main style={S.main}>
+        {tab === "dashboard" && (
+          <Dashboard products={products} balances={balances} totals={totals} setTab={setTab} />
+        )}
+        {tab === "in" && (
+          <MoveForm
+            mode="in"
+            products={products}
+            balances={balances}
+            onSubmit={async (txn) => {
+              await addTxn(txn);
+              showToast(`บันทึกรับเข้า ${txn.qty} ${products.find(p=>p.code===txn.code)?.unit||""} แล้ว`, "in");
+            }}
+          />
+        )}
+        {tab === "out" && (
+          <MoveForm
+            mode="out"
+            products={products}
+            balances={balances}
+            onSubmit={async (txn) => {
+              const bal = balances[txn.code]?.qty || 0;
+              if (txn.qty > bal) {
+                showToast(`สต๊อกไม่พอ (คงเหลือ ${bal})`, "warn");
+                return;
+              }
+              await addTxn(txn);
+              showToast(`บันทึกจำหน่ายออก ${txn.qty} หน่วย แล้ว`, "out");
+            }}
+          />
+        )}
+        {tab === "history" && (
+          <HistoryView products={products} txns={txns} onDelete={deleteTxn} />
+        )}
+        {tab === "products" && (
+          <ProductsView
+            products={products}
+            balances={balances}
+            onAdd={async (p) => {
+              if (products.some((x) => x.code === p.code)) {
+                showToast("มีรหัสสินค้านี้อยู่แล้ว", "warn");
+                return;
+              }
+              await addProduct(p);
+              showToast("เพิ่มสินค้าใหม่แล้ว", "in");
+            }}
+            onDelete={async (code) => {
+              await deleteProduct(code);
+              showToast("ลบสินค้าแล้ว", "warn");
+            }}
+          />
+        )}
+      </main>
+
+      {toast && <Toast toast={toast} />}
+    </div>
+  );
+}
+
+// ================= Design tokens =================
+const S = {
+  colors: {
+    kraft: "#EDE4D3",
+    kraftDeep: "#DDCBA8",
+    ink: "#2B2420",
+    inkSoft: "#6B5F4F",
+    line: "#D8CBAE",
+    card: "#FBF8F2",
+    navy: "#1F3A3D",
+    navySoft: "#2E5256",
+    amber: "#C9722A",
+    amberSoft: "#F0DCC4",
+    green: "#3E6B4F",
+    greenSoft: "#DCEADB",
+    red: "#B23A2E",
+    redSoft: "#F5DCD6",
+    white: "#FFFFFF",
+  },
+  font: {
+    display: "'Kanit', 'Noto Sans Thai', sans-serif",
+    body: "'Sarabun', 'Noto Sans Thai', sans-serif",
+    mono: "'JetBrains Mono', monospace",
+  },
+  page: {
+    minHeight: "100vh",
+    background: "#EDE4D3",
+    fontFamily: "'Sarabun','Noto Sans Thai',sans-serif",
+    color: "#2B2420",
+    paddingBottom: 64,
+  },
+  main: { maxWidth: 980, margin: "0 auto", padding: "0 20px" },
+};
+
+function GlobalStyle() {
+  return (
+    <style>{`
+      @import url('https://fonts.googleapis.com/css2?family=Kanit:wght@500;600;700;800&family=Sarabun:wght@400;500;600;700&display=swap');
+      * { box-sizing: border-box; }
+      body { margin: 0; }
+      input, select, button { font-family: 'Sarabun','Noto Sans Thai',sans-serif; }
+      ::placeholder { color: #A99B84; }
+      .card-row:hover { background: #F3EEE1; }
+      button { cursor: pointer; }
+      table { border-collapse: collapse; width: 100%; }
+    `}</style>
+  );
+}
+
+// ================= Header / Nav =================
+function Header({ saving }) {
+  return (
+    <div style={{ background: S.colors.navy, color: "#F2ECDD", padding: "22px 20px 26px" }}>
+      <div style={{ maxWidth: 980, margin: "0 auto", display: "flex", alignItems: "center", gap: 14 }}>
+        <div style={{
+          width: 46, height: 46, borderRadius: 10, background: S.colors.amber,
+          display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
+        }}>
+          <Boxes size={26} color="#fff" />
+        </div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontFamily: S.font.display, fontWeight: 700, fontSize: 22, lineHeight: 1.3 }}>
+            คลังกล่อง — บันทึกสต๊อกสินค้า
+          </div>
+          <div style={{ fontSize: 14, color: "#B9C6C4", marginTop: 2, lineHeight: 1.5 }}>
+            รับเข้า • จำหน่ายออก • ยอดคงเหลือ ของกล่องบรรจุภัณฑ์
+          </div>
+        </div>
+        <div style={{
+          fontSize: 12, color: saving ? "#F0DCC4" : "#8FA5A2", display: "flex",
+          alignItems: "center", gap: 6, whiteSpace: "nowrap",
+        }}>
+          {saving ? <><Loader2 size={14} style={{ animation: "spin 1s linear infinite" }} /> กำลังบันทึก…</> : "บันทึกอัตโนมัติ"}
+        </div>
+      </div>
+      <style>{`@keyframes spin{to{transform:rotate(360deg)}}`}</style>
+    </div>
+  );
+}
+
+function NavTabs({ tab, setTab, lowStock }) {
+  const items = [
+    { id: "dashboard", label: "ภาพรวม", icon: ClipboardList },
+    { id: "in", label: "รับเข้า", icon: PackagePlus },
+    { id: "out", label: "จำหน่ายออก", icon: PackageMinus },
+    { id: "history", label: "ประวัติ", icon: History },
+    { id: "products", label: "สินค้า", icon: Package },
+  ];
+  return (
+    <div style={{ background: S.colors.navySoft, borderBottom: `1px solid #16292B` }}>
+      <div style={{
+        maxWidth: 980, margin: "0 auto", display: "flex", gap: 4, padding: "0 14px",
+        overflowX: "auto",
+      }}>
+        {items.map((it) => {
+          const Icon = it.icon;
+          const active = tab === it.id;
+          return (
+            <button
+              key={it.id}
+              onClick={() => setTab(it.id)}
+              style={{
+                display: "flex", alignItems: "center", gap: 7, padding: "12px 16px",
+                background: "transparent", border: "none",
+                borderBottom: active ? `3px solid ${S.colors.amber}` : "3px solid transparent",
+                color: active ? "#fff" : "#AEC0BD", fontSize: 14.5, fontWeight: active ? 700 : 500,
+                whiteSpace: "nowrap", position: "relative", transition: "color .15s",
+              }}
+            >
+              <Icon size={16} />
+              {it.label}
+              {it.id === "dashboard" && lowStock > 0 && (
+                <span style={{
+                  background: S.colors.red, color: "#fff", fontSize: 10.5, fontWeight: 700,
+                  borderRadius: 20, padding: "1px 6px", marginLeft: 2,
+                }}>{lowStock}</span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// ================= Dashboard =================
+function Dashboard({ products, balances, totals, setTab }) {
+  return (
+    <div style={{ paddingTop: 22 }}>
+      <div style={{
+        display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))", gap: 12,
+        marginBottom: 24,
+      }}>
+        <StatCard
+          icon={<Boxes size={20} />} label="มูลค่าสต๊อกคงเหลือ"
+          value={`฿${THB(totals.stockValue)}`} color={S.colors.navy}
+        />
+        <StatCard
+          icon={<TrendingDown size={20} />} label="ยอดขายสะสม"
+          value={`฿${THB(totals.revenue)}`} color={S.colors.amber}
+        />
+        <StatCard
+          icon={<Package size={20} />} label="จำนวนหน่วยคงเหลือรวม"
+          value={`${totals.totalUnits.toLocaleString("th-TH")} หน่วย`} color={S.colors.green}
+        />
+        <StatCard
+          icon={<AlertCircle size={20} />} label="สินค้าใกล้หมด (≤2)"
+          value={`${totals.lowStock} รายการ`} color={totals.lowStock ? S.colors.red : S.colors.inkSoft}
+        />
+      </div>
+
+      <div style={{ display: "flex", gap: 10, marginBottom: 20 }}>
+        <QuickBtn icon={<PackagePlus size={17} />} label="บันทึกรับเข้า" onClick={() => setTab("in")} bg={S.colors.green} />
+        <QuickBtn icon={<PackageMinus size={17} />} label="บันทึกจำหน่ายออก" onClick={() => setTab("out")} bg={S.colors.amber} />
+      </div>
+
+      <SectionTitle>ยอดคงเหลือรายสินค้า</SectionTitle>
+      <div style={{
+        background: S.colors.card, border: `1px solid ${S.colors.line}`, borderRadius: 14,
+        overflow: "hidden",
+      }}>
+        <table>
+          <thead>
+            <tr style={{ background: "#F2ECDD" }}>
+              <Th>รหัสสินค้า</Th><Th align="left">รายการ</Th><Th>คงเหลือ</Th><Th>หน่วย</Th><Th align="right">มูลค่า</Th>
+            </tr>
+          </thead>
+          <tbody>
+            {products.map((p) => {
+              const bal = balances[p.code]?.qty || 0;
+              const low = bal <= 2;
+              return (
+                <tr key={p.code} className="card-row" style={{ borderTop: `1px solid ${S.colors.line}` }}>
+                  <Td mono>{p.code}</Td>
+                  <Td align="left">{p.name}
+                    <div style={{ fontSize: 12, color: S.colors.inkSoft }}>{p.subunit} ใบ/{p.unit} • ฿{THB(p.price)}/{p.unit}</div>
+                  </Td>
+                  <Td>
+                    <span style={{
+                      fontWeight: 700, fontFamily: S.font.mono,
+                      color: low ? S.colors.red : S.colors.ink,
+                    }}>{bal}</span>
+                  </Td>
+                  <Td>{p.unit}</Td>
+                  <Td align="right">฿{THB(bal * p.price)}</Td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function StatCard({ icon, label, value, color }) {
+  return (
+    <div style={{
+      background: S.colors.card, border: `1px solid ${S.colors.line}`, borderRadius: 14,
+      padding: "16px 16px", borderTop: `4px solid ${color}`,
+    }}>
+      <div style={{ color, marginBottom: 8 }}>{icon}</div>
+      <div style={{ fontSize: 13, color: S.colors.inkSoft, marginBottom: 4, lineHeight: 1.4 }}>{label}</div>
+      <div style={{ fontFamily: S.font.display, fontWeight: 700, fontSize: 21, lineHeight: 1.3 }}>{value}</div>
+    </div>
+  );
+}
+
+function QuickBtn({ icon, label, onClick, bg }) {
+  return (
+    <button onClick={onClick} style={{
+      flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 8,
+      background: bg, color: "#fff", border: "none", borderRadius: 12, padding: "13px 16px",
+      fontSize: 15, fontWeight: 700, boxShadow: "0 2px 0 rgba(0,0,0,.12)",
+    }}>
+      {icon}{label}
+    </button>
+  );
+}
+
+function SectionTitle({ children }) {
+  return (
+    <div style={{
+      fontFamily: S.font.display, fontWeight: 700, fontSize: 17, color: S.colors.ink,
+      margin: "6px 0 10px", display: "flex", alignItems: "center", gap: 8,
+    }}>{children}</div>
+  );
+}
+
+function Th({ children, align = "center" }) {
+  return (
+    <th style={{
+      textAlign: align, padding: "11px 12px", fontSize: 13, color: S.colors.inkSoft,
+      fontWeight: 700, whiteSpace: "nowrap",
+    }}>{children}</th>
+  );
+}
+function Td({ children, align = "center", mono }) {
+  return (
+    <td style={{
+      textAlign: align, padding: "11px 12px", fontSize: 14.5,
+      fontFamily: mono ? S.font.mono : S.font.body, lineHeight: 1.5, verticalAlign: "middle",
+    }}>{children}</td>
+  );
+}
+
+// ================= In / Out Form =================
+function MoveForm({ mode, products, balances, onSubmit }) {
+  const isIn = mode === "in";
+  const [code, setCode] = useState(products[0]?.code || "");
+  const [qty, setQty] = useState(1);
+  const [date, setDate] = useState(todayStr());
+  const [note, setNote] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [checked, setChecked] = useState(false);
+
+  const prod = products.find((p) => p.code === code);
+  const [price, setPrice] = useState(prod?.price || 0);
+  useEffect(() => { setPrice(prod?.price || 0); }, [code]); // eslint-disable-line
+
+  const bal = balances[code]?.qty || 0;
+  const amount = (Number(qty) || 0) * (Number(price) || 0);
+
+  const submit = (e) => {
+    e.preventDefault();
+    if (!prod || !qty || qty <= 0) return;
+    onSubmit({
+      type: mode, code, qty: Number(qty), unitPrice: Number(price),
+      amount, date, note, loaded, checked,
+    });
+    setQty(1); setNote(""); setLoaded(false); setChecked(false);
+  };
+
+  const accent = isIn ? S.colors.green : S.colors.amber;
+  const accentSoft = isIn ? S.colors.greenSoft : S.colors.amberSoft;
+
+  return (
+    <div style={{ paddingTop: 22, maxWidth: 620 }}>
+      <SectionTitle>
+        {isIn ? <PackagePlus size={19} color={accent} /> : <PackageMinus size={19} color={accent} />}
+        {isIn ? "บันทึกรับสินค้าเข้าคลัง" : "บันทึกจำหน่ายสินค้าออก"}
+      </SectionTitle>
+
+      <form onSubmit={submit} style={{
+        background: S.colors.card, border: `1px solid ${S.colors.line}`, borderRadius: 14, padding: 20,
+      }}>
+        <Field label="สินค้า">
+          <select value={code} onChange={(e) => setCode(e.target.value)} style={inputStyle}>
+            {products.map((p) => (
+              <option key={p.code} value={p.code}>{p.code} — {p.name}</option>
+            ))}
+          </select>
+        </Field>
+
+        <div style={{
+          background: accentSoft, borderRadius: 10, padding: "10px 14px", margin: "4px 0 16px",
+          fontSize: 13.5, color: S.colors.ink, display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 6,
+        }}>
+          <span>คงเหลือปัจจุบัน: <b style={{ fontFamily: S.font.mono }}>{bal}</b> {prod?.unit}</span>
+          <span>{prod?.subunit} ใบ/{prod?.unit}</span>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
+          <Field label={`จำนวน (${prod?.unit || "หน่วย"})`}>
+            <input type="number" min="0.5" step="0.5" value={qty}
+              onChange={(e) => setQty(e.target.value)} style={inputStyle} required />
+          </Field>
+          <Field label="วันที่">
+            <input type="date" value={date} onChange={(e) => setDate(e.target.value)} style={inputStyle} />
+          </Field>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14, marginTop: 14 }}>
+          <Field label="ราคา/หน่วย (บาท)">
+            <input type="number" min="0" step="0.01" value={price}
+              onChange={(e) => setPrice(e.target.value)} style={inputStyle} />
+          </Field>
+          <Field label="จำนวนเงินรวม">
+            <div style={{ ...inputStyle, display: "flex", alignItems: "center", background: "#F2ECDD", fontWeight: 700 }}>
+              ฿{THB(amount)}
+            </div>
+          </Field>
+        </div>
+
+        <Field label={isIn ? "หมายเหตุ (เช่น ผู้ส่ง / เลขที่ใบส่งของ)" : "หมายเหตุ (เช่น ชื่อลูกค้า)"}>
+          <input type="text" value={note} onChange={(e) => setNote(e.target.value)}
+            placeholder={isIn ? "ไม่บังคับ" : "ไม่บังคับ"} style={inputStyle} />
+        </Field>
+
+        {!isIn && (
+          <div style={{ display: "flex", gap: 20, margin: "14px 0 4px" }}>
+            <Checkbox label="จัดขึ้นรถแล้ว" checked={loaded} onChange={setLoaded} />
+            <Checkbox label="ตรวจนับแล้ว" checked={checked} onChange={setChecked} />
+          </div>
+        )}
+
+        <button type="submit" style={{
+          marginTop: 18, width: "100%", background: accent, color: "#fff", border: "none",
+          borderRadius: 10, padding: "13px", fontSize: 15.5, fontWeight: 700,
+          display: "flex", alignItems: "center", justifyContent: "center", gap: 8,
+        }}>
+          {isIn ? <PackagePlus size={18} /> : <PackageMinus size={18} />}
+          {isIn ? "บันทึกรับเข้า" : "บันทึกจำหน่ายออก"}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function Field({ label, children }) {
+  return (
+    <label style={{ display: "block", marginBottom: 14 }}>
+      <div style={{ fontSize: 13.5, color: S.colors.inkSoft, marginBottom: 6, fontWeight: 600 }}>{label}</div>
+      {children}
+    </label>
+  );
+}
+const inputStyle = {
+  width: "100%", border: `1px solid ${S.colors.line}`, borderRadius: 9, padding: "10px 12px",
+  fontSize: 15, background: "#fff", color: S.colors.ink, outline: "none",
+};
+function Checkbox({ label, checked, onChange }) {
+  return (
+    <button type="button" onClick={() => onChange(!checked)} style={{
+      display: "flex", alignItems: "center", gap: 7, background: "transparent", border: "none",
+      color: S.colors.ink, fontSize: 14.5, padding: 0,
+    }}>
+      {checked ? <CheckSquare size={19} color={S.colors.green} /> : <Square size={19} color={S.colors.inkSoft} />}
+      {label}
+    </button>
+  );
+}
+
+// ================= History =================
+function HistoryView({ products, txns, onDelete }) {
+  const [filter, setFilter] = useState("all"); // all|in|out
+  const [q, setQ] = useState("");
+
+  const nameOf = (code) => products.find((p) => p.code === code)?.name || code;
+  const unitOf = (code) => products.find((p) => p.code === code)?.unit || "";
+
+  const filtered = txns.filter((t) => {
+    if (filter !== "all" && t.type !== filter) return false;
+    if (q && !(`${t.code} ${nameOf(t.code)} ${t.note || ""}`.toLowerCase().includes(q.toLowerCase()))) return false;
+    return true;
+  });
+
+  return (
+    <div style={{ paddingTop: 22 }}>
+      <SectionTitle><History size={19} />ประวัติรายการเคลื่อนไหว</SectionTitle>
+
+      <div style={{ display: "flex", gap: 10, marginBottom: 14, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 4, background: S.colors.card, border: `1px solid ${S.colors.line}`, borderRadius: 10, padding: 4 }}>
+          {[["all", "ทั้งหมด"], ["in", "รับเข้า"], ["out", "จำหน่ายออก"]].map(([v, l]) => (
+            <button key={v} onClick={() => setFilter(v)} style={{
+              border: "none", borderRadius: 7, padding: "7px 13px", fontSize: 13.5, fontWeight: 600,
+              background: filter === v ? S.colors.navy : "transparent",
+              color: filter === v ? "#fff" : S.colors.inkSoft,
+            }}>{l}</button>
+          ))}
+        </div>
+        <div style={{ flex: 1, minWidth: 180, position: "relative" }}>
+          <Search size={16} style={{ position: "absolute", left: 11, top: 11, color: S.colors.inkSoft }} />
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="ค้นหารหัส/ชื่อ/หมายเหตุ"
+            style={{ ...inputStyle, paddingLeft: 34 }} />
+        </div>
+      </div>
+
+      {filtered.length === 0 ? (
+        <EmptyState text="ยังไม่มีรายการในหมวดนี้" />
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {filtered.map((t) => (
+            <div key={t.id} style={{
+              background: S.colors.card, border: `1px solid ${S.colors.line}`, borderRadius: 12,
+              padding: "12px 14px", display: "flex", alignItems: "center", gap: 12,
+            }}>
+              <div style={{
+                width: 38, height: 38, borderRadius: 9, flexShrink: 0,
+                background: t.type === "in" ? S.colors.greenSoft : S.colors.amberSoft,
+                display: "flex", alignItems: "center", justifyContent: "center",
+              }}>
+                {t.type === "in"
+                  ? <TrendingUp size={18} color={S.colors.green} />
+                  : <TrendingDown size={18} color={S.colors.amber} />}
+              </div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontWeight: 700, fontSize: 14.5, display: "flex", gap: 8, alignItems: "baseline", flexWrap: "wrap" }}>
+                  {nameOf(t.code)}
+                  <span style={{ fontWeight: 400, fontSize: 12.5, color: S.colors.inkSoft, fontFamily: S.font.mono }}>{t.code}</span>
+                </div>
+                <div style={{ fontSize: 12.5, color: S.colors.inkSoft, marginTop: 3, lineHeight: 1.6 }}>
+                  {fmtDateTH(t.date)} · {t.qty} {unitOf(t.code)} × ฿{THB(t.unitPrice)}
+                  {t.note ? ` · ${t.note}` : ""}
+                  {t.type === "out" && (t.loaded || t.checked) ? " · " : ""}
+                  {t.type === "out" && t.loaded ? "🚚 ขึ้นรถแล้ว " : ""}
+                  {t.type === "out" && t.checked ? "✔ ตรวจนับแล้ว" : ""}
+                </div>
+              </div>
+              <div style={{
+                fontWeight: 700, fontSize: 15, whiteSpace: "nowrap",
+                color: t.type === "in" ? S.colors.green : S.colors.amber,
+              }}>
+                {t.type === "in" ? "+" : "-"}฿{THB(t.amount)}
+              </div>
+              <button onClick={() => onDelete(t.id)} style={{
+                border: "none", background: "transparent", color: S.colors.red, padding: 6,
+                display: "flex",
+              }} title="ลบรายการ">
+                <Trash2 size={16} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function EmptyState({ text }) {
+  return (
+    <div style={{
+      textAlign: "center", padding: "40px 20px", color: S.colors.inkSoft,
+      background: S.colors.card, border: `1px dashed ${S.colors.line}`, borderRadius: 14,
+    }}>
+      <ClipboardList size={28} style={{ marginBottom: 8, opacity: .6 }} />
+      <div style={{ fontSize: 14.5 }}>{text}</div>
+    </div>
+  );
+}
+
+// ================= Products =================
+function ProductsView({ products, balances, onAdd, onDelete }) {
+  const [showForm, setShowForm] = useState(false);
+  const [form, setForm] = useState({ code: "", name: "", unit: "แพ็ค", subunit: "", price: "" });
+
+  const submit = (e) => {
+    e.preventDefault();
+    if (!form.code || !form.name) return;
+    onAdd({
+      code: form.code.trim(), name: form.name.trim(), unit: form.unit || "แพ็ค",
+      subunit: Number(form.subunit) || 0, price: Number(form.price) || 0,
+    });
+    setForm({ code: "", name: "", unit: "แพ็ค", subunit: "", price: "" });
+    setShowForm(false);
+  };
+
+  return (
+    <div style={{ paddingTop: 22 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+        <SectionTitle><Package size={19} />รายการสินค้าทั้งหมด ({products.length})</SectionTitle>
+        <button onClick={() => setShowForm((v) => !v)} style={{
+          display: "flex", alignItems: "center", gap: 6, background: showForm ? S.colors.inkSoft : S.colors.navy,
+          color: "#fff", border: "none", borderRadius: 9, padding: "9px 14px", fontSize: 13.5, fontWeight: 700,
+        }}>
+          {showForm ? <X size={15} /> : <Plus size={15} />} {showForm ? "ยกเลิก" : "เพิ่มสินค้า"}
+        </button>
+      </div>
+
+      {showForm && (
+        <form onSubmit={submit} style={{
+          background: S.colors.card, border: `1px solid ${S.colors.line}`, borderRadius: 14, padding: 18, marginBottom: 18,
+        }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
+            <Field label="รหัสสินค้า">
+              <input required style={inputStyle} value={form.code} onChange={(e) => setForm({ ...form, code: e.target.value })} />
+            </Field>
+            <Field label="ชื่อรายการ">
+              <input required style={inputStyle} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+            </Field>
+            <Field label="หน่วย">
+              <input style={inputStyle} value={form.unit} onChange={(e) => setForm({ ...form, unit: e.target.value })} />
+            </Field>
+            <Field label="หน่วยย่อย (จำนวนใบ/หน่วย)">
+              <input type="number" style={inputStyle} value={form.subunit} onChange={(e) => setForm({ ...form, subunit: e.target.value })} />
+            </Field>
+            <Field label="ราคา/หน่วย (บาท)">
+              <input type="number" step="0.01" style={inputStyle} value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} />
+            </Field>
+          </div>
+          <button type="submit" style={{
+            marginTop: 6, background: S.colors.green, color: "#fff", border: "none", borderRadius: 9,
+            padding: "10px 18px", fontSize: 14.5, fontWeight: 700,
+          }}>บันทึกสินค้าใหม่</button>
+        </form>
+      )}
+
+      <div style={{ background: S.colors.card, border: `1px solid ${S.colors.line}`, borderRadius: 14, overflow: "hidden" }}>
+        <table>
+          <thead>
+            <tr style={{ background: "#F2ECDD" }}>
+              <Th>รหัสสินค้า</Th><Th align="left">รายการ</Th><Th>หน่วยย่อย</Th><Th align="right">ราคา/หน่วย</Th><Th>คงเหลือ</Th><Th></Th>
+            </tr>
+          </thead>
+          <tbody>
+            {products.map((p) => (
+              <tr key={p.code} className="card-row" style={{ borderTop: `1px solid ${S.colors.line}` }}>
+                <Td mono>{p.code}</Td>
+                <Td align="left">{p.name}</Td>
+                <Td>{p.subunit} ใบ</Td>
+                <Td align="right">฿{THB(p.price)}</Td>
+                <Td><b style={{ fontFamily: S.font.mono }}>{balances[p.code]?.qty || 0}</b></Td>
+                <Td>
+                  <button onClick={() => onDelete(p.code)} style={{ border: "none", background: "transparent", color: S.colors.red }}>
+                    <Trash2 size={15} />
+                  </button>
+                </Td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// ================= Toast =================
+function Toast({ toast }) {
+  const bg = toast.kind === "warn" ? S.colors.red : toast.kind === "out" ? S.colors.amber : S.colors.green;
+  return (
+    <div style={{
+      position: "fixed", bottom: 22, left: "50%", transform: "translateX(-50%)",
+      background: bg, color: "#fff", padding: "12px 20px", borderRadius: 30, fontSize: 14,
+      fontWeight: 600, boxShadow: "0 6px 20px rgba(0,0,0,.25)", zIndex: 50, display: "flex",
+      alignItems: "center", gap: 8, whiteSpace: "nowrap",
+    }}>
+      {toast.msg}
+    </div>
+  );
+}
