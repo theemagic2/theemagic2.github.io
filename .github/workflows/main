@@ -1,0 +1,39 @@
+yamlname: Deploy Static Content to Pages
+
+on:
+  push:
+    branches: ["main"] # หรือใส่ชื่อ branch ของคุณ เช่น master
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps: deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-level: 20
+      - name: Install dependencies and Build
+        run: |
+          npm install
+          npm run build
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: './dist' # หากใช้ Vite ให้ใส่ ./dist แต่ถ้าเป็น Create React App ให้เปลี่ยนเป็น ./build
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
